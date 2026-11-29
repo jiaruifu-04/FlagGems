@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import itertools
 import random
 
 import numpy as np
@@ -89,9 +90,19 @@ FP8_W8A8_BLOCK_SCALE_BMM_SHAPES = [
 
 
 def _is_fp8e4nv_supported():
+    if FP8_DTYPE is None:
+        return False
     if flag_gems.bmm_w8a8_fp8.__module__.endswith("_mthreads.ops.bmm_w8a8_fp8"):
         return True
-    if flag_gems.device != "cuda" or FP8_DTYPE is None:
+    if flag_gems.vendor_name == "enflame":
+        # GCU has no CUDA capability query; probe whether the backend can
+        # allocate an fp8e4nv tensor instead.
+        try:
+            torch.zeros(1, dtype=FP8_DTYPE, device=flag_gems.device)
+        except Exception:
+            return False
+        return True
+    if flag_gems.device != "cuda":
         return False
     major, minor = torch.cuda.get_device_capability()
     return major + minor / 10 >= 8.9
@@ -246,3 +257,133 @@ def test_bmm_w8a8_fp8(batch, M, N, K, channel_wise, use_out, column_major):
     )
 
     utils.gems_assert_close(res_out, ref_out, torch.bfloat16, reduce_dim=K)
+
+
+@pytest.mark.bmm_w8a8_fp8
+@pytest.mark.skipif(
+    not flag_gems.bmm_w8a8_fp8.__module__.endswith("_mthreads.ops.bmm_w8a8_fp8"),
+    reason="channel-wise FP8 BMM graph regression requires MThreads",
+)
+@pytest.mark.parametrize("batch", [1, 2])
+@pytest.mark.parametrize("M", [192, 224])
+@pytest.mark.parametrize("K", [2048, 4096])
+def test_bmm_w8a8_fp8_long_k_graph_replay(batch, M, K):
+    # These partial M tiles previously hit MP31 barriers during graph replay.
+    torch.manual_seed(0)
+    N = 1024
+
+    def make_inputs():
+        a = torch.randn((batch, M, K), dtype=torch.bfloat16, device=flag_gems.device)
+        b = torch.randn((batch, K, N), dtype=torch.bfloat16, device=flag_gems.device)
+        a_fp8, a_scale = _quantize_a_fp8_per_mk_block(a, 1, K)
+        b_fp8, b_scale = _quantize_b_fp8_per_nk_block(b, 1, K)
+        b_fp8 = b_fp8.transpose(1, 2).contiguous().transpose(1, 2)
+        return a_fp8, b_fp8, a_scale, b_scale
+
+    A_fp8, B_fp8, A_scale, B_scale = make_inputs()
+    out = torch.empty((batch, M, N), dtype=torch.bfloat16, device=A_fp8.device)
+    backend = torch.musa
+    stream = backend.Stream()
+    stream.wait_stream(backend.current_stream())
+    with backend.stream(stream):
+        for _ in range(3):
+            flag_gems.bmm_w8a8_fp8(
+                A_fp8, B_fp8, A_scale, B_scale, block_size=(1, 1, K), out=out
+            )
+        graph = backend.MUSAGraph()
+        with backend.graph(graph):
+            result = flag_gems.bmm_w8a8_fp8(
+                A_fp8, B_fp8, A_scale, B_scale, block_size=(1, 1, K), out=out
+            )
+    backend.current_stream().wait_stream(stream)
+    assert result is out
+
+    for _ in range(3):
+        # Keep captured addresses, but replace both operands and both scales.
+        for target, updated in zip((A_fp8, B_fp8, A_scale, B_scale), make_inputs()):
+            target.copy_(updated)
+        out.fill_(float("nan"))
+        for _ in range(20):
+            graph.replay()
+        backend.synchronize()
+
+        ref_a = utils.to_reference(A_fp8.float())
+        ref_b = utils.to_reference(B_fp8.float())
+        ref_sa = utils.to_reference(A_scale)
+        ref_sb = utils.to_reference(B_scale)
+        ref_out = (torch.bmm(ref_a, ref_b) * ref_sa * ref_sb).to(torch.bfloat16)
+        utils.gems_assert_close(out, ref_out, torch.bfloat16, reduce_dim=K)
+
+
+EMPTY_BMM_SHAPES = [
+    shape for shape in itertools.product((0, 2), (0, 3), (0, 5), (0, 4)) if 0 in shape
+]
+
+
+@pytest.mark.bmm
+@pytest.mark.parametrize("batch, M, N, K", EMPTY_BMM_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_bmm_empty_dimensions(batch, M, N, K, dtype):
+    mat1 = torch.empty((batch, M, K), dtype=dtype, device=flag_gems.device)
+    mat2 = torch.empty((batch, K, N), dtype=dtype, device=flag_gems.device)
+    expected = torch.bmm(mat1.cpu(), mat2.cpu())
+
+    result = flag_gems.bmm(mat1, mat2)
+
+    assert result.shape == expected.shape
+    assert result.dtype == dtype
+    assert result.device == mat1.device
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.bmm_out
+@pytest.mark.parametrize("batch, M, N, K", EMPTY_BMM_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("strided", [False, True])
+def test_bmm_out_empty_dimensions(batch, M, N, K, dtype, strided):
+    mat1 = torch.empty((batch, M, K), dtype=dtype, device=flag_gems.device)
+    mat2 = torch.empty((batch, K, N), dtype=dtype, device=flag_gems.device)
+    expected = torch.bmm(mat1.cpu(), mat2.cpu())
+    shape = (batch, M, 2 * N + 1) if strided else (batch, M, N)
+    storage = torch.full(shape, float("nan"), dtype=dtype, device=flag_gems.device)
+    out = storage[..., 1::2] if strided else storage
+    expected_storage = torch.full(shape, float("nan"), dtype=dtype)
+    expected_out = expected_storage[..., 1::2] if strided else expected_storage
+    expected_out.copy_(expected)
+    strides, offset = out.stride(), out.storage_offset()
+
+    result = flag_gems.bmm_out(mat1, mat2, out=out)
+
+    assert result is out
+    assert out.shape == expected.shape
+    assert out.dtype == dtype
+    assert out.device == mat1.device
+    assert out.stride() == strides
+    assert out.storage_offset() == offset
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        storage.cpu(), expected_storage, rtol=0, atol=0, equal_nan=True
+    )
+
+
+@pytest.mark.bmm
+@pytest.mark.bmm_out
+@pytest.mark.parametrize("use_out", [False, True])
+@pytest.mark.parametrize(
+    "a_shape, b_shape, message",
+    [
+        ((0, 0, 4), (2, 4, 5), "Batch dim mismatch"),
+        ((2, 0, 4), (2, 3, 5), "K dim mismatch"),
+    ],
+)
+def test_bmm_empty_dimensions_reject_mismatch(a_shape, b_shape, message, use_out):
+    mat1 = torch.empty(a_shape, device=flag_gems.device)
+    mat2 = torch.empty(b_shape, device=flag_gems.device)
+    with pytest.raises(AssertionError, match=message):
+        if use_out:
+            out = torch.empty(
+                (a_shape[0], a_shape[1], b_shape[2]), device=flag_gems.device
+            )
+            flag_gems.bmm_out(mat1, mat2, out=out)
+        else:
+            flag_gems.bmm(mat1, mat2)
