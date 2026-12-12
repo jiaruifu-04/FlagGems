@@ -942,6 +942,8 @@ class ParallelBenchmarkMixin:
         return [metric for _, _, metric in merged_metrics]
 
     def run(self):
+        if getattr(Config, "kernel_check", False):
+            return super().run()
         if Config.query:
             self.init_default_config()
             attri = OperationAttribute(
