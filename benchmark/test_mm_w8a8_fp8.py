@@ -21,6 +21,10 @@ import yaml
 import flag_gems
 
 from . import consts
+from .mm_w8a8_fp8_utils import (
+    prepare_cuda_scaled_mm_inputs,
+    record_cuda_scaled_mm_geometry,
+)
 from .test_blas_perf_parallel import ParallelBlasBenchmark
 
 _MM_W8A8_FP8_OUT_CACHE = {}
@@ -73,6 +77,17 @@ class MmW8A8Fp8Benchmark(ParallelBlasBenchmark):
     def get_parallel_metric_group_size(self, shape):
         return 1
 
+    def get_latency(self, op, *args, **kwargs):
+        if flag_gems.vendor_name == "nvidia" and op is self.torch_op:
+            args = prepare_cuda_scaled_mm_inputs(*args)
+        return super().get_latency(op, *args, **kwargs)
+
+    def _measure_input(self, input, case_id=None, dtype=None):
+        metric = super()._measure_input(input, case_id, dtype)
+        if flag_gems.vendor_name == "nvidia":
+            record_cuda_scaled_mm_geometry(metric, input)
+        return metric
+
     def get_input_iter(self, dtype):
         # Keep row-major A and column-major B for both benchmark paths.
         for b, m, n, k in self.shapes:
@@ -98,6 +113,13 @@ class MmW8A8Fp8Benchmark(ParallelBlasBenchmark):
 
 @pytest.mark.mm_w8a8
 def test_mm_w8a8_fp8(monkeypatch):
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame backend: benchmark/consts.get_fp8_dtype() returns None when "
+            "flag_gems.device != 'cuda', so the shared harness feeds non-FP8 "
+            "tensors to both the FP8-only mm_w8a8_fp8 kernel and the native "
+            "torch._scaled_mm baseline"
+        )
     if not {"mm_w8a8_fp8", "mm_w8a8_fp8_out"} <= vars(flag_gems).keys():
         pytest.skip("mm_w8a8_fp8 benchmark requires a supported FP8 backend")
 
